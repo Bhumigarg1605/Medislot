@@ -1,0 +1,12 @@
+'use strict';
+const express = require('express');
+const controller = require('../controllers/appointmentController');
+const { verifyToken, requireRole } = require('../middleware/auth');
+const router = express.Router();
+router.use(verifyToken);
+router.post('/', requireRole(['PATIENT']), controller.createAppointment);
+router.get('/my', requireRole(['PATIENT']), controller.listMyAppointments);
+router.get('/:id', requireRole(['ADMIN', 'DOCTOR', 'PATIENT']), controller.getAppointment);
+router.patch('/:id/cancel', requireRole(['PATIENT']), controller.cancelAppointment);
+router.patch('/:id/reschedule', requireRole(['PATIENT']), controller.rescheduleAppointment);
+module.exports = router;
