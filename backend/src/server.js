@@ -23,10 +23,33 @@ const env = z.object({
   DATABASE_URL: z.string().min(1), JWT_SECRET: z.string().min(32), FRONTEND_URL: z.string().url(),
   AI_SERVICE_URL: z.string().url(), PORT: z.coerce.number().int().positive().default(4000),
 }).parse(process.env);
+
+function normalizeOrigin(value) {
+  try { return new URL(value).origin; }
+  catch { return null; }
+}
+
+const allowedWebOrigins = new Set([
+  normalizeOrigin(env.FRONTEND_URL),
+  'https://medislot-nes7.vercel.app',
+].filter(Boolean));
+const isAllowedWebOrigin = (origin, callback) => {
+  if (!origin || allowedWebOrigins.has(normalizeOrigin(origin)) || /^https:\/\/medislot-nes7(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin)) {
+    return callback(null, true);
+  }
+  return callback(null, false);
+};
+const corsOptions = {
+  origin: isAllowedWebOrigin,
+  methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  optionsSuccessStatus: 204,
+};
 const app = express();
 app.disable('x-powered-by');
 app.use(helmet());
-app.use(cors({ origin: env.FRONTEND_URL, methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization'] }));
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 app.use(express.json({ limit: '32kb' }));
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.get('/api/health', async (_req, res, next) => {
@@ -49,7 +72,7 @@ app.use((error, _req, res, _next) => {
 });
 
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: env.FRONTEND_URL, methods: ['GET', 'POST'], allowedHeaders: ['Authorization'] } });
+const io = new Server(server, { cors: { ...corsOptions, methods: ['GET', 'POST'] } });
 installSocketAuth(io);
 setSocketServer(io);
 server.listen(env.PORT, () => { console.log(`MediSlot API listening on port ${env.PORT}`); startAppointmentReminders(); });

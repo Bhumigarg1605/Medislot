@@ -1,14 +1,24 @@
 import axios from 'axios';
 import { AUTH_TOKEN_KEY } from './authStorage';
 
+function normalizeApiBaseUrl(value) {
+  const base = String(value || 'http://localhost:4000').trim().replace(/\/+$/, '');
+  // All Express routers are mounted beneath /api. Accept either the Render
+  // origin or an origin already ending in /api, without duplicating the prefix.
+  return `${base.replace(/(?:\/api)+$/i, '')}/api`;
+}
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:4000/api',
+  baseURL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:4000/api'),
   timeout: 20000,
   headers: { 'Content-Type': 'application/json' },
 });
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem(AUTH_TOKEN_KEY);
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  // Endpoint callers use router-relative paths (for example /auth/me). This
+  // also protects against a caller accidentally including the API prefix.
+  if (/^\/api(?:\/|$)/i.test(config.url || '')) config.url = config.url.replace(/^\/api(?=\/|$)/i, '');
   return config;
 });
 api.interceptors.response.use((response) => response, (error) => {
