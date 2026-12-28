@@ -33,6 +33,26 @@ class RecommendDoctorsRequest(BaseModel):
     maxFee: float | None = Field(default=None, gt=0)
 
 
+class DoctorRecommendation(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    doctor: dict[str, Any]
+    score: float
+    specialtyRelevance: float
+    reasons: list[str]
+
+
+class RecommendDoctorsResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    isEmergency: bool
+    safetyNotice: str
+    emergencyNotice: str | None = None
+    hospitalId: str | None = None
+    bookingType: Literal['ONLINE', 'OFFLINE'] | None = None
+    detectedDepartments: list[str]
+    recommendations: list[DoctorRecommendation]
+    dataSource: str | None = None
+
+
 class AvailableSlot(BaseModel):
     model_config = ConfigDict(extra="allow")
     startTime: str = Field(validation_alias=AliasChoices("startTime", "slotStartTime"))

@@ -1,13 +1,13 @@
 from fastapi import APIRouter, HTTPException
 
 from ..db import active_hospital_exists, load_hospital_doctors
-from ..schemas import RecommendDoctorsRequest
+from ..schemas import RecommendDoctorsRequest, RecommendDoctorsResponse
 from ..services.recommender import EMERGENCY_NOTICE, SAFETY_NOTICE, detect_departments, has_red_flag, recommend_doctors
 
 router = APIRouter(tags=["doctor-discovery"])
 
 
-@router.post("/recommend-doctors")
+@router.post("/recommend-doctors", response_model=RecommendDoctorsResponse)
 def recommend(request: RecommendDoctorsRequest) -> dict:
     if has_red_flag(request.concernText):
         return {"isEmergency": True, "emergencyNotice": EMERGENCY_NOTICE, "safetyNotice": SAFETY_NOTICE, "detectedDepartments": [], "recommendations": []}

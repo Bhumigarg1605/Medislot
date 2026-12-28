@@ -5,6 +5,34 @@ const { postToAI } = require('../utils/aiClient');
 const { parseDate, utcToday, isPastIstSlot } = require('../utils/date');
 const { timeMinutes, formatTime } = require('../utils/appointmentService');
 
+const recommendationResponseSchema = z.object({
+  isEmergency: z.boolean(),
+  safetyNotice: z.string().min(1),
+  emergencyNotice: z.string().optional(),
+  detectedDepartments: z.array(z.string()),
+  recommendations: z.array(z.object({
+    doctor: z.object({ id: z.string().min(1) }).passthrough(),
+    score: z.number().finite(),
+    reasons: z.array(z.string()),
+  }).passthrough()),
+  bookingType: z.enum(['ONLINE', 'OFFLINE']).optional(),
+}).passthrough();
+
+function validateRecommendationResponse(result, requestedBookingType, res) {
+  const parsed = recommendationResponseSchema.safeParse(result.body);
+  const bookingTypeMatches = !result.body.bookingType || result.body.bookingType === requestedBookingType;
+  if (parsed.success && bookingTypeMatches) return parsed.data;
+
+  const issues = parsed.success
+    ? [{ path: ['bookingType'], message: `Expected ${requestedBookingType}, received ${result.body.bookingType}` }]
+    : parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message }));
+  const diagnostic = { path: '/recommend-doctors', upstreamStatus: result.status, validationErrors: issues };
+  if (process.env.AI_LOG_RAW_RESPONSES === 'true') diagnostic.rawResponsePreview = String(result.rawBody || '').slice(0, 2048);
+  console.error('[MediSlot AI] Recommendation response failed schema validation', diagnostic);
+  res.status(502).json({ error: 'AI service response failed validation', details: issues });
+  return null;
+}
+
 const recommendSchema = z.object({
   concernText: z.string().trim().min(3).max(4000).optional(),
   problem: z.string().trim().min(3).max(4000).optional(),
@@ -70,7 +98,10 @@ async function recommendDoctors(req, res, next) {
       concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee,
       doctors: [...byDoctor.values()],
     });
-    return forward(res, result);
+    if (result.status < 200 || result.status >= 300) return forward(res, result);
+    const responseBody = validateRecommendationResponse(result, bookingType, res);
+    if (!responseBody) return;
+    return res.status(result.status).json(responseBody);
   } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); return next(error); }
 }
 
