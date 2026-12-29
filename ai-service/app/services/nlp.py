@@ -1,62 +1,45 @@
 from __future__ import annotations
 
 import logging
-import os
-from threading import Lock
+import re
 from typing import Any
 
 import numpy as np
-import spacy
-from fastapi import HTTPException
-from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger(__name__)
-_model: SentenceTransformer | None = None
-_model_lock = Lock()
-_nlp: Any | None = None
 
 
 def get_nlp() -> Any:
-    global _nlp
-    if _nlp is None:
-        try:
-            _nlp = spacy.load(os.getenv("SPACY_MODEL", "en_core_web_sm"))
-        except OSError:
-            logger.warning("spaCy model is not installed; using the English tokenizer pipeline")
-            _nlp = spacy.blank("en")
-            _nlp.add_pipe("sentencizer")
-    return _nlp
+    """Lightweight placeholder kept for backwards compatibility."""
+    return None
 
 
 def process_concern(text: str) -> str:
-    doc = get_nlp()(text.strip())
-    terms = [token.lemma_.lower() if token.lemma_ else token.text.lower() for token in doc if not token.is_space and not token.is_punct]
-    return " ".join(terms) if terms else text.strip()
+    cleaned = (text or "").strip().lower()
+    terms = re.findall(r"[a-z0-9]+", cleaned)
+    return " ".join(terms) if terms else cleaned
 
 
-def get_sentence_model() -> SentenceTransformer:
-    global _model
-    if _model is None:
-        with _model_lock:
-            if _model is None:
-                model_name = os.getenv("SENTENCE_TRANSFORMER_MODEL", "all-MiniLM-L6-v2")
-                try:
-                    _model = SentenceTransformer(model_name)
-                except Exception as exc:
-                    logger.exception("Could not load sentence transformer model %s", model_name)
-                    raise HTTPException(status_code=503, detail="Semantic recommendation model is unavailable") from exc
-    return _model
+def get_sentence_model() -> Any:
+    """Lightweight placeholder kept for backwards compatibility."""
+    return None
 
 
 def semantic_scores(query: str, texts: list[str]) -> list[float]:
     if not texts:
         return []
     try:
-        model = get_sentence_model()
-        vectors = model.encode([query, *texts], normalize_embeddings=True, convert_to_numpy=True)
-        return np.clip(vectors[1:] @ vectors[0], -1.0, 1.0).astype(float).tolist()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Semantic encoding failed")
-        raise HTTPException(status_code=503, detail="Semantic recommendation is temporarily unavailable") from exc
+        processed_query = process_concern(query)
+        processed_texts = [process_concern(t) for t in texts]
+
+        corpus = [processed_query, *processed_texts]
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+        tfidf_matrix = vectorizer.fit_transform(corpus)
+
+        similarities = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:])[0]
+        return np.clip(similarities, -1.0, 1.0).astype(float).tolist()
+    except Exception:
+        logger.exception("Lightweight similarity scoring failed; returning neutral scores")
+        return [0.0 for _ in texts]
