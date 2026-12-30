@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "ai-service"))
 
 from app.routers import recommendations  # noqa: E402
 from app.services import recommender  # noqa: E402
+from app.services.medical_knowledge import SPECIALTIES  # noqa: E402
+from app.services.nlp import analyze_concern, has_red_flag, semantic_scores  # noqa: E402
 
 app = FastAPI()
 app.include_router(recommendations.router)
@@ -65,6 +67,121 @@ def check_backend_schema(response: dict) -> None:
 
 
 class RecommendationContractTest(unittest.TestCase):
+    def test_catalog_covers_seeded_departments(self):
+        result = subprocess.run(
+            ["node", "-e", "console.log(JSON.stringify(require(process.argv[1]).standardDepartments.map(d => d.name)))",
+             str(ROOT / "backend/src/data/standardDepartments.js")],
+            text=True, capture_output=True, check=True,
+        )
+        seeded = set(json.loads(result.stdout))
+        catalog = {specialty.name for specialty in SPECIALTIES}
+        self.assertFalse(seeded - catalog, f"Missing seeded departments: {seeded - catalog}")
+        for name in seeded:
+            with self.subTest(department=name):
+                self.assertIn(name, [match.name for match in analyze_concern(name).matches])
+
+    def test_everyday_queries_match_and_pass_backend_schema(self):
+        cases = {
+            "eye testing": "Ophthalmology",
+            "blurry vision": "Ophthalmology",
+            "my eyes are blurry": "Ophthalmology",
+            "sugar check": "Endocrinology",
+            "diabetis checkup": "Endocrinology",
+            "loose motions": "Gastroenterology",
+            "gas and acidity": "Gastroenterology",
+            "BP check": "Cardiology",
+            "heart racing": "Cardiology",
+            "skin pimples": "Dermatology",
+            "ear wax removal": "Otorhinolaryngology (ENT)",
+            "knee swelling": "Orthopedics",
+            "pain in my knee": "Orthopedics",
+            "my shoulder hurts": "Orthopedics",
+            "baby fever": "Pediatrics",
+            "period pain": "Obstetrics & Gynecology (OB-GYN)",
+            "migrane": "Neurology",
+            "panic attacks": "Psychiatry",
+            "chronic cough": "Respiratory Medicine (Pulmonology)",
+            "high creatinine": "Nephrology",
+            "burning urination": "Urology",
+            "painful urination": "Urology",
+            "low platelets": "Hematology",
+            "hernia": "General Surgery",
+            "pre anesthesia check": "Anesthesiology",
+            "MRI scan": "Radiodiagnosis (Radiology)",
+            "radiotherapy planning": "Radiation Oncology",
+            "rehab consultation": "Physical Medicine & Rehabilitation",
+            "PET scan": "Nuclear Medicine",
+            "blood transfusion": "Transfusion Medicine",
+            "hospice support": "Palliative Medicine",
+            "frailty": "Geriatrics",
+            "sports injury": "Sports Medicine",
+            "family doctor": "Family Medicine",
+            "child hernia": "Pediatric Surgery",
+            "heart surgery consultation": "Cardiothoracic & Vascular Surgery (CTVS)",
+            "scar revision": "Plastic & Reconstructive Surgery",
+            "cancer surgery": "Surgical Oncology",
+            "dental checkup": "Dentistry",
+            "physio session": "Physiotherapy",
+            "blood culture": "Microbiology",
+            "biopsy report": "Pathology",
+        }
+        for concern, expected in cases.items():
+            with self.subTest(concern=concern):
+                doctors = [
+                    {"id": "matching", "specialization": expected, "departments": [{"name": expected}],
+                     "experienceYears": 10, "availabilitySummary": [{"dayOfWeek": "MONDAY"}]},
+                    {"id": "unrelated", "specialization": "Anatomy", "departments": [{"name": "Anatomy"}],
+                     "experienceYears": 25, "availabilitySummary": [{"dayOfWeek": "MONDAY"}]},
+                ]
+                with patch.object(recommendations, "active_hospital_exists", return_value=True), \
+                     patch.object(recommendations, "load_hospital_doctors", return_value=doctors):
+                    response = asyncio.run(request_recommendations({
+                        "concernText": concern, "hospitalId": "test-hospital", "bookingType": "ONLINE",
+                        "doctors": [{"id": doctor["id"]} for doctor in doctors],
+                    }))
+                check_backend_schema(response)
+                self.assertFalse(response["isEmergency"])
+                self.assertIn(expected, response["detectedDepartments"])
+                self.assertEqual(response["recommendations"][0]["doctor"]["id"], "matching")
+                self.assertGreaterEqual(response["recommendations"][0]["score"], 75)
+                self.assertNotIn("unrelated", [row["doctor"]["id"] for row in response["recommendations"]])
+
+    def test_general_fallback_and_emergencies(self):
+        doctors = [
+            {"id": "general", "specialization": "General Medicine", "departments": [{"name": "General Medicine"}]},
+            {"id": "eye", "specialization": "Ophthalmology", "departments": [{"name": "Ophthalmology"}]},
+        ]
+        with patch.object(recommendations, "active_hospital_exists", return_value=True), \
+             patch.object(recommendations, "load_hospital_doctors", return_value=doctors):
+            for concern in ("I feel unwell and tired", "headache and knee pain", "something feels wrong"):
+                with self.subTest(concern=concern):
+                    response = asyncio.run(request_recommendations({
+                        "concernText": concern, "hospitalId": "test-hospital",
+                        "doctors": [{"id": doctor["id"]} for doctor in doctors],
+                    }))
+                    check_backend_schema(response)
+                    self.assertEqual(response["recommendations"][0]["doctor"]["id"], "general")
+                    self.assertTrue(any("General Medicine" in reason for reason in response["recommendations"][0]["reasons"]))
+            for concern in ("severe chest pain", "I can't breathe", "face drooping and slurred speech",
+                            "heavy bleeding", "unconscious", "sudden severe headache"):
+                with self.subTest(concern=concern):
+                    response = asyncio.run(request_recommendations({
+                        "concernText": concern, "hospitalId": "test-hospital", "doctors": [],
+                    }))
+                    check_backend_schema(response)
+                    self.assertTrue(response["isEmergency"])
+                    self.assertTrue(response["emergencyNotice"])
+                    self.assertEqual(response["recommendations"], [])
+        self.assertFalse(has_red_flag("no chest pain but eye testing"))
+        self.assertTrue(has_red_flag("I have no idea why chest pain started"))
+        self.assertTrue(has_red_flag("not only chest pain but difficulty breathing"))
+
+    def test_empty_tfidf_and_unrelated_specialties(self):
+        self.assertEqual(semantic_scores("", ["", "!!!"]), [0.0, 0.0])
+        self.assertEqual(recommender.recommend_doctors("eye testing", [
+            {"id": "heart", "specialization": "Cardiology", "experienceYears": 30},
+        ], None, None), [])
+
     def test_serialized_responses_match_backend(self):
         doctor = {
             "id": "test-doctor", "doctorCode": "DOC-TEST", "fullName": "Test Doctor",
@@ -90,7 +207,8 @@ class RecommendationContractTest(unittest.TestCase):
                         check_backend_schema(response)
 
     def test_nonfinite_scoring_inputs_are_normalized(self):
-        doctor = {"id": "test-doctor", "experienceYears": float("inf"), "consultationFee": float("nan"),
+        doctor = {"id": "test-doctor", "specialization": "General Medicine",
+                  "experienceYears": float("inf"), "consultationFee": float("nan"),
                   "currentWaitMins": float("inf"), "currentQueueLength": float("nan")}
         with patch.object(recommender, "semantic_scores", return_value=[float("nan")]):
             result = recommender.recommend_doctors("routine cough", [doctor], None, None)

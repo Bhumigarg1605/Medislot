@@ -2,7 +2,8 @@ from fastapi import APIRouter, HTTPException
 
 from ..db import active_hospital_exists, load_hospital_doctors
 from ..schemas import RecommendDoctorsRequest, RecommendDoctorsResponse
-from ..services.recommender import EMERGENCY_NOTICE, SAFETY_NOTICE, detect_departments, has_red_flag, recommend_doctors
+from ..services.nlp import analyze_concern, has_red_flag
+from ..services.recommender import EMERGENCY_NOTICE, SAFETY_NOTICE, doctor_labels, recommend_doctors
 
 router = APIRouter(tags=["doctor-discovery"])
 
@@ -24,6 +25,8 @@ def recommend(request: RecommendDoctorsRequest) -> dict:
     missing = [doctor_id for doctor_id in unique_ids if doctor_id not in found_ids]
     if missing:
         raise HTTPException(status_code=422, detail="Every supplied doctor must be active and affiliated with the selected hospital")
-    detected = detect_departments(request.concernText)
-    recommendations = recommend_doctors(request.concernText, doctors, request.preferredLanguage, request.maxFee, request.bookingType, detected)
+    labels = tuple(label for doctor in doctors for label in doctor_labels(doctor))
+    analysis = analyze_concern(request.concernText, labels)
+    detected = [match.name for match in analysis.matches]
+    recommendations = recommend_doctors(request.concernText, doctors, request.preferredLanguage, request.maxFee, request.bookingType, analysis)
     return {"isEmergency": False, "safetyNotice": SAFETY_NOTICE, "hospitalId": request.hospitalId, "bookingType": request.bookingType, "detectedDepartments": detected, "recommendations": recommendations[:5], "dataSource": "live_postgresql"}
