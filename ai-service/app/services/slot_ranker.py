@@ -6,7 +6,6 @@ from statistics import median
 from typing import Any
 
 import numpy as np
-from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 
 TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -44,10 +43,12 @@ def predict_consultation_durations(history: list[dict[str, Any]], features: list
             continue
     targets = [int(round(target)) for _, target in usable]
     if len(usable) >= 20:
+        from sklearn.ensemble import GradientBoostingRegressor
         model = GradientBoostingRegressor(random_state=17, n_estimators=100, max_depth=2, loss="huber")
         model.fit(np.asarray([features for features, _ in usable]), np.asarray([target for _, target in usable]))
         label = "gradient_boosting"
     elif len(usable) >= 8:
+        from sklearn.ensemble import RandomForestRegressor
         model = RandomForestRegressor(random_state=17, n_estimators=120, min_samples_leaf=2, n_jobs=1)
         model.fit(np.asarray([features for features, _ in usable]), np.asarray([target for _, target in usable]))
         label = "random_forest"

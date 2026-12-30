@@ -109,7 +109,7 @@ SPECIALTIES = (
               "knee pain|knee swelling|joint pain|bone pain|back pain|shoulder pain|ankle pain|fracture|broken bone|arthritis|sprain|hip pain|neck pain|joint stiffness|heel pain|slipped disc|sciatica|backache",
               "bone checkup|joint assessment|fracture followup|cast removal|joint replacement consultation"),
     specialty("Ophthalmology", "ophthalmology|ophthalmologist|eye specialist|eye doctor|ophthalmic",
-              "eye pain|red eye|itchy eyes|blurred vision|blurry vision|blurred eyes|blurred eyesight|vision problem|watering eyes|watery eyes|dry eyes|eye infection|cataract|glaucoma|eye strain|poor eyesight",
+              "eye|eye pain|red eye|itchy eyes|blurred vision|blurry vision|blurred eyes|blurred eyesight|vision problem|watering eyes|watery eyes|dry eyes|eye infection|cataract|glaucoma|eye strain|poor eyesight",
               "eye testing|eye test|eye checkup|vision test|vision check|sight test|vision screening|retina check|cataract surgery consultation|glasses prescription"),
     specialty("Otorhinolaryngology (ENT)", "otorhinolaryngology|otolaryngology|ENT|ear nose throat|ent specialist|ear specialist",
               "ear pain|earache|hearing loss|ringing in ears|blocked nose|nose blocked|sinus pain|sinus infection|sore throat|throat pain|tonsils|nose bleeding|vertigo|ear discharge|blocked ear",

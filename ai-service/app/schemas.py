@@ -32,6 +32,14 @@ class RecommendDoctorsRequest(BaseModel):
     preferredLanguage: str | None = Field(default=None, max_length=80)
     maxFee: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
+    @field_validator("concernText")
+    @classmethod
+    def meaningful_concern(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3 or not any(character.isalnum() for character in value):
+            raise ValueError("Provide a symptom or concern using words")
+        return value
+
 
 class RecommendedDoctor(BaseModel):
     model_config = ConfigDict(extra="allow")

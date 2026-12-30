@@ -4,6 +4,7 @@ const controller = require('../controllers/aiController');
 const { verifyToken } = require('../middleware/auth');
 const router = express.Router();
 router.use(verifyToken);
+router.get('/warmup', controller.warmup);
 router.post('/recommend-doctors', controller.recommendDoctors);
 router.post('/rank-slots', controller.rankSlots);
 router.post('/chat', controller.assistantChat);

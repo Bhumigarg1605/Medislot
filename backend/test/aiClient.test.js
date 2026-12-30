@@ -53,7 +53,7 @@ test('retries gateway HTML and network failures until the service responds', asy
   const result = await postToAI('/recommend-doctors', {}, options);
   assert.equal(result.status, 200);
   assert.equal(calls, 4);
-  assert.deepEqual(waits, [3000, 6000, 42000]);
+  assert.deepEqual(waits, [3000, 6000, 39000]);
 });
 
 test('retries timeouts and HTML proxy pages', async () => {
@@ -66,7 +66,7 @@ test('retries timeouts and HTML proxy pages', async () => {
     return json();
   });
   assert.equal((await postToAI('/rank-slots', {}, options)).status, 200);
-  assert.deepEqual(waits, [3000, 6000, 42000]);
+  assert.deepEqual(waits, [3000, 6000, 39000]);
 });
 
 test('stops after the budget and returns a friendly error', async () => {
@@ -94,4 +94,26 @@ test('does not retry a missing route or invalid JSON success', async () => {
     assert.deepEqual(waits, []);
   }
   assert.equal(safeTargetUrl('https://user:pass@ai.example.test/path?token=secret'), 'https://ai.example.test/path');
+});
+
+test('retries rate limits and honors Retry-After within the budget', async () => {
+  let calls = 0;
+  const { options, waits } = clock(async () => {
+    calls += 1;
+    return calls === 1 ? new Response('limited', { status: 429, headers: { 'retry-after': '8' } }) : json();
+  });
+  assert.equal((await postToAI('/recommend-doctors', {}, options)).status, 200);
+  assert.deepEqual(waits, [8000]);
+});
+
+test('does not retry client errors or expose response content in invalid JSON errors', async () => {
+  const { options, waits } = clock(async () => new Response('private patient text', {
+    status: 200, headers: { 'content-type': 'text/plain' },
+  }));
+  await assert.rejects(() => postToAI('/recommend-doctors', {}, options), (error) => {
+    assert.equal(error.code, 'AI_INVALID_RESPONSE');
+    assert.doesNotMatch(error.message, /private patient text/);
+    return true;
+  });
+  assert.deepEqual(waits, []);
 });

@@ -3,32 +3,35 @@
 const { performance } = require('node:perf_hooks');
 const { setTimeout: delay } = require('node:timers/promises');
 
-// The final pause gives a sleeping Render service time to boot even when
-// its gateway returns 502 immediately on each of the first attempts.
-const RETRY_DELAYS_MS = [3000, 6000, 42000];
-const GATEWAY_STATUSES = new Set([502, 503, 504]);
+const RETRY_DELAYS_MS = [3000, 6000, 10000];
+const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+const COLD_START_GRACE_MS = 48000;
 
 function configuredTimeout(name, fallback) {
   const value = Number(process.env[name]);
   return Number.isSafeInteger(value) && value >= 1000 && value <= 180000 ? value : fallback;
 }
 
-function wakingUpError() {
-  return Object.assign(new Error('The AI service may be waking up. Please try again in a few seconds.'), { status: 503 });
+function serviceError(message, status, code) {
+  return Object.assign(new Error(message), { status, code });
+}
+
+function unavailableError() {
+  return serviceError('AI recommendation service is waking up or temporarily unavailable. Please try again in a few seconds.', 503, 'AI_UNAVAILABLE');
 }
 
 function parseJsonResponse(rawBody) {
   const text = String(rawBody || '').trim();
-  if (!text) throw new SyntaxError('AI service returned an empty response body');
+  if (!text) throw new SyntaxError('Empty response body');
   try { return JSON.parse(text); }
   catch (jsonError) {
-    // Tolerate model or proxy layers that fence valid JSON as Markdown.
     const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
     if (fenced) {
       try { return JSON.parse(fenced[1]); }
-      catch (fenceError) { throw new SyntaxError(`JSON inside Markdown fence is invalid: ${fenceError.message}`); }
+      catch { throw new SyntaxError('Invalid JSON inside Markdown fence'); }
     }
-    throw new SyntaxError(`Response is not JSON: ${jsonError.message}`);
+    // Parser messages can include excerpts of sensitive response bodies.
+    throw new SyntaxError('Response is not valid JSON');
   }
 }
 
@@ -43,102 +46,122 @@ function safeTargetUrl(target) {
   } catch { return '(invalid AI_SERVICE_URL)'; }
 }
 
-function logResponseFailure({ path, target, status, contentType, rawBody, error }) {
-  const diagnostic = {
-    path,
-    ...(status === 404 ? { method: 'POST', targetUrl: safeTargetUrl(target) } : {}),
-    upstreamStatus: status,
-    contentType: contentType || '(missing)',
-    bodyBytes: Buffer.byteLength(rawBody || '', 'utf8'),
-    parseError: error.message,
-  };
-  // Response previews are opt-in because assistant responses can contain
-  // sensitive health details. Enable temporarily while diagnosing a deploy.
-  if (process.env.AI_LOG_RAW_RESPONSES === 'true' && path === '/recommend-doctors') {
-    diagnostic.rawResponsePreview = String(rawBody || '').slice(0, 2048);
+function targetUrl(path) {
+  const base = process.env.AI_SERVICE_URL;
+  if (!base) throw serviceError('AI service is not configured. Please contact support.', 503, 'AI_CONFIGURATION');
+  try {
+    const url = new URL(base);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
+    return `${base.replace(/\/+$/, '')}${path}`;
+  } catch {
+    throw serviceError('AI service is not configured correctly. Please contact support.', 503, 'AI_CONFIGURATION');
   }
-  console.error('[MediSlot AI] Invalid upstream response', diagnostic);
+}
+
+function logFailure({ path, attempt, status, contentType, summary, retrying, waitMs }) {
+  // Never include the request, response body, exception message or patient data.
+  console.error('[MediSlot AI] Upstream failure', {
+    path, attempt, status: status ?? null, contentType: contentType?.split(';')[0] || null,
+    summary, retrying, ...(waitMs == null ? {} : { waitMs }),
+  });
+}
+
+function networkSummary(error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'timeout';
+  const code = error?.cause?.code || error?.code;
+  return ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(code)
+    ? code : 'network error';
 }
 
 async function postToAI(path, payload, options = {}) {
-  const baseUrl = process.env.AI_SERVICE_URL;
-  if (!baseUrl) throw Object.assign(new Error('AI service is not configured'), { status: 503 });
-  const target = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  try {
-    const url = new URL(target);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error();
-  } catch {
-    throw Object.assign(new Error('AI service URL is not configured correctly'), { status: 503 });
-  }
-  const body = JSON.stringify(payload);
+  const target = targetUrl(path);
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const sleep = options.sleep || delay;
   const now = options.now || (() => performance.now());
-  const timeoutMs = options.timeoutMs ?? configuredTimeout('AI_REQUEST_TIMEOUT_MS', 65000);
-  const attemptTimeoutMs = options.attemptTimeoutMs ?? configuredTimeout('AI_REQUEST_ATTEMPT_TIMEOUT_MS', 55000);
-  const deadline = now() + timeoutMs;
+  const attemptTimeout = options.attemptTimeoutMs ?? configuredTimeout('AI_SERVICE_TIMEOUT_MS', 60000);
+  const totalTimeout = options.timeoutMs ?? configuredTimeout('AI_SERVICE_TOTAL_TIMEOUT_MS', 90000);
+  const started = now();
+  const deadline = started + totalTimeout;
+  const body = JSON.stringify(payload);
 
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  for (let index = 0; index <= RETRY_DELAYS_MS.length; index += 1) {
     const remaining = Math.floor(deadline - now());
     if (remaining <= 0) break;
-    let response;
-    let rawBody;
-    let transient;
+    let status, contentType, summary, retryAfter;
     try {
-      response = await fetchImpl(target, {
+      const response = await fetchImpl(target, {
         method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body, signal: AbortSignal.timeout(Math.max(1, Math.min(attemptTimeoutMs, remaining))),
+        body, signal: AbortSignal.timeout(Math.max(1, Math.min(attemptTimeout, remaining))),
       });
-      if (GATEWAY_STATUSES.has(response.status)) {
-        transient = `HTTP ${response.status}`;
+      status = response.status;
+      contentType = response.headers.get('content-type') || '';
+      if (TRANSIENT_STATUSES.has(status)) {
+        summary = `HTTP ${status}`;
+        const seconds = Number(response.headers.get('retry-after'));
+        if (Number.isFinite(seconds) && seconds > 0) retryAfter = Math.min(seconds * 1000, 30000);
         if (response.body) await response.body.cancel().catch(() => {});
       } else {
-        rawBody = await response.text();
+        const rawBody = await response.text();
+        const html = /text\/html/i.test(contentType) || /^\s*(?:<!doctype html|<html|<head|<body)/i.test(rawBody);
+        if (html && (status < 400 || status >= 500)) {
+          summary = 'HTML proxy response';
+        } else {
+          let parsed;
+          try { parsed = parseJsonResponse(rawBody); }
+          catch {
+            logFailure({ path, attempt: index + 1, status, contentType, summary: 'Invalid JSON response', retrying: false });
+            throw serviceError('The AI service returned an invalid response. Please try again or contact support if it persists.', 502, 'AI_INVALID_RESPONSE');
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            logFailure({ path, attempt: index + 1, status, contentType, summary: 'Unexpected JSON shape', retrying: false });
+            throw serviceError('The AI service returned an invalid response. Please try again or contact support if it persists.', 502, 'AI_INVALID_RESPONSE');
+          }
+          return { status, body: parsed };
+        }
       }
     } catch (error) {
-      transient = error.name === 'TimeoutError' || error.name === 'AbortError' ? 'timeout' : 'network error';
+      if (error.code === 'AI_INVALID_RESPONSE') throw error;
+      summary = networkSummary(error);
     }
 
-    if (!transient) {
-      const contentType = response.headers.get('content-type');
-      if (response.status === 404) {
-        console.error('[MediSlot AI] Upstream route returned 404', {
-          method: 'POST', targetUrl: safeTargetUrl(target), upstreamStatus: response.status,
-          contentType: contentType || '(missing)',
-        });
-      }
-      let parsed;
-      try { parsed = parseJsonResponse(rawBody); }
-      catch (error) {
-        const html = /text\/html/i.test(contentType || '') || /^\s*(?:<!doctype html|<html|<head|<body)/i.test(rawBody || '');
-        if (html && (response.status < 400 || response.status >= 500)) {
-          transient = 'HTML proxy response';
-        } else {
-          logResponseFailure({ path, target, status: response.status, contentType, rawBody, error });
-          throw Object.assign(new Error(`AI service returned a non-JSON response (HTTP ${response.status})`), { status: 502 });
-        }
-      }
-      if (!transient) {
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          const error = new TypeError(`Expected a JSON object, received ${parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed}`);
-          logResponseFailure({ path, target, status: response.status, contentType, rawBody, error });
-          throw Object.assign(new Error(`AI service returned an unexpected JSON shape (HTTP ${response.status})`), { status: 502 });
-        }
-        return { status: response.status, body: parsed, rawBody };
-      }
-    }
-
-    if (attempt === RETRY_DELAYS_MS.length) break;
-    const available = Math.floor(deadline - now());
-    if (available <= 1000) break;
-    const waitMs = Math.min(RETRY_DELAYS_MS[attempt], Math.max(0, available - 5000));
-    console.warn('[MediSlot AI] Retrying transient upstream failure', {
-      path, attempt: attempt + 1, reason: transient, waitMs,
-    });
-    if (waitMs) await sleep(waitMs);
+    const remainingForRetry = Math.floor(deadline - now());
+    const canRetry = index < RETRY_DELAYS_MS.length && remainingForRetry > 1000;
+    // Fast gateway failures otherwise exhaust all retries before Render finishes booting.
+    const coldStartWait = index === 2 ? Math.max(0, COLD_START_GRACE_MS - (now() - started)) : 0;
+    const waitMs = canRetry ? Math.max(RETRY_DELAYS_MS[index], retryAfter || 0, coldStartWait) : 0;
+    const retrying = canRetry && waitMs + 1000 < remainingForRetry;
+    logFailure({ path, attempt: index + 1, status, contentType, summary, retrying, waitMs: retrying ? Math.round(waitMs) : 0 });
+    if (!retrying) break;
+    await sleep(waitMs);
   }
-  console.error('[MediSlot AI] Retry budget exhausted', { path, targetUrl: safeTargetUrl(target) });
-  throw wakingUpError();
+  throw unavailableError();
 }
 
-module.exports = { postToAI, parseJsonResponse, safeTargetUrl };
+// Authenticated callers trigger a single background health request per process.
+let warmupPromise;
+let lastWarmup = 0;
+let warmupCooldown = 15000;
+function warmAI() {
+  if (warmupPromise) return warmupPromise;
+  if (Date.now() - lastWarmup < warmupCooldown) return Promise.resolve();
+  lastWarmup = Date.now();
+  warmupCooldown = 15000;
+  warmupPromise = Promise.resolve().then(async () => {
+    try {
+      const response = await fetch(targetUrl('/health'), {
+        method: 'GET', signal: AbortSignal.timeout(configuredTimeout('AI_SERVICE_TIMEOUT_MS', 60000)),
+      });
+      if (!response.ok) {
+        console.error('[MediSlot AI] Warm-up failed', { status: response.status, contentType: response.headers.get('content-type')?.split(';')[0] || null });
+      } else {
+        warmupCooldown = 120000;
+      }
+      if (response.body) await response.body.cancel().catch(() => {});
+    } catch (error) {
+      console.error('[MediSlot AI] Warm-up failed', { summary: networkSummary(error) });
+    }
+  }).finally(() => { warmupPromise = undefined; });
+  return warmupPromise;
+}
+
+module.exports = { postToAI, parseJsonResponse, safeTargetUrl, warmAI };

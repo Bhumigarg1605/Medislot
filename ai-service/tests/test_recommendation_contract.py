@@ -10,11 +10,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "ai-service"))
 
 from app.routers import recommendations  # noqa: E402
+from app.schemas import RecommendDoctorsRequest  # noqa: E402
 from app.services import recommender  # noqa: E402
 from app.services.medical_knowledge import SPECIALTIES  # noqa: E402
 from app.services.nlp import analyze_concern, has_red_flag, semantic_scores  # noqa: E402
@@ -82,6 +84,7 @@ class RecommendationContractTest(unittest.TestCase):
 
     def test_everyday_queries_match_and_pass_backend_schema(self):
         cases = {
+            "eyes": "Ophthalmology",
             "eye testing": "Ophthalmology",
             "blurry vision": "Ophthalmology",
             "my eyes are blurry": "Ophthalmology",
@@ -181,6 +184,13 @@ class RecommendationContractTest(unittest.TestCase):
         self.assertEqual(recommender.recommend_doctors("eye testing", [
             {"id": "heart", "specialization": "Cardiology", "experienceYears": 30},
         ], None, None), [])
+
+    def test_empty_and_punctuation_only_concerns_are_rejected(self):
+        for concern in ("", "   ", "!!!", "___"):
+            with self.subTest(concern=concern), self.assertRaises(ValidationError):
+                RecommendDoctorsRequest.model_validate({
+                    "concernText": concern, "hospitalId": "test-hospital", "doctors": [],
+                })
 
     def test_serialized_responses_match_backend(self):
         doctor = {

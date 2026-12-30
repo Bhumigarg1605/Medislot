@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 from contextlib import contextmanager
 from datetime import date
 from typing import Any, Iterator
@@ -30,6 +31,11 @@ def connection() -> Iterator[psycopg.Connection[Any]]:
     except HTTPException:
         raise
     except psycopg.Error as exc:
+        # Connection strings and SQL parameters may contain sensitive data.
+        logging.getLogger(__name__).error(
+            "AI database operation failed: type=%s sqlstate=%s",
+            type(exc).__name__, getattr(exc, "sqlstate", None),
+        )
         raise HTTPException(status_code=503, detail="Live database data is temporarily unavailable") from exc
 
 

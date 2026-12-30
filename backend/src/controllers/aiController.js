@@ -1,7 +1,8 @@
 'use strict';
 const { z } = require('zod');
 const prisma = require('../utils/prisma');
-const { postToAI } = require('../utils/aiClient');
+const { postToAI, warmAI } = require('../utils/aiClient');
+const { fallbackRecommendations, urgentRecommendation } = require('../utils/recommendationFallback');
 const { recommendationResponseSchema } = require('../schemas/aiResponses');
 const { parseDate, utcToday, isPastIstSlot } = require('../utils/date');
 const { timeMinutes, formatTime } = require('../utils/appointmentService');
@@ -15,9 +16,8 @@ function validateRecommendationResponse(result, requestedBookingType, res) {
     ? [{ path: ['bookingType'], message: `Expected ${requestedBookingType}, received ${result.body.bookingType}` }]
     : parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message }));
   const diagnostic = { path: '/recommend-doctors', upstreamStatus: result.status, validationErrors: issues };
-  if (process.env.AI_LOG_RAW_RESPONSES === 'true') diagnostic.rawResponsePreview = String(result.rawBody || '').slice(0, 2048);
   console.error('[MediSlot AI] Recommendation response failed schema validation', diagnostic);
-  res.status(502).json({ error: 'AI service response failed validation', details: issues });
+  res.status(502).json({ error: 'Doctor recommendations could not be verified. Please retry or contact support if this continues.' });
   return null;
 }
 
@@ -31,7 +31,7 @@ const recommendSchema = z.object({
   city: z.string().trim().min(1).max(120).optional(),
   preferredLanguage: z.string().trim().min(1).max(80).optional(),
   maxFee: z.number().positive().optional(),
-}).strict().refine((data) => Boolean(data.concernText || data.problem || data.symptoms), { path: ['concernText'], message: 'Provide concernText, problem, or symptoms' }).transform((data) => ({
+}).strict().refine((data) => /[\p{L}\p{N}]/u.test(data.concernText || data.problem || data.symptoms || ''), { path: ['concernText'], message: 'Describe your concern using words' }).transform((data) => ({
   hospitalId: data.hospitalId,
   concernText: data.concernText || data.problem || data.symptoms,
   bookingType: data.bookingType || 'OFFLINE',
@@ -43,12 +43,29 @@ const rankSchema = z.object({ doctorId: z.string().min(1), date: z.string().rege
 const chatSchema = z.object({ message: z.string().trim().min(1).max(4000), sessionContext: z.record(z.string(), z.unknown()).optional(), selectedHospitalId: z.string().min(1).optional(), liveBackendData: z.record(z.string(), z.unknown()).optional() }).strict();
 function invalid(res, parsed) { return res.status(400).json({ error: 'Invalid request', details: parsed.error.issues.map(({ path, message }) => ({ field: path.join('.'), message })) }); }
 function forward(res, result) { return res.status(result.status).json(result.body); }
+function aiError(res, error, operation) {
+  console.error('[MediSlot AI] Request failed', { operation, type: error.name || 'Error', code: error.code || 'INTERNAL_ERROR', status: error.status || 500 });
+  return res.status(error.status || 500).json({
+    error: error.status ? error.message : 'The hospital directory could not be loaded. Please try again shortly or contact support.',
+  });
+}
+function warmup(_req, res) {
+  void warmAI();
+  return res.status(202).json({ status: 'warming' });
+}
 
 async function recommendDoctors(req, res, next) {
   const parsed = recommendSchema.safeParse(req.body); if (!parsed.success) return invalid(res, parsed);
   try {
     const hospital = await prisma.hospital.findFirst({ where: { id: parsed.data.hospitalId, isActive: true }, select: { id: true } });
     if (!hospital) return res.status(404).json({ error: 'Participating hospital not found' });
+    // Do not delay emergency guidance while an upstream service wakes up.
+    const urgent = urgentRecommendation(parsed.data);
+    if (urgent) {
+      const responseBody = validateRecommendationResponse({ status: 200, body: urgent }, parsed.data.bookingType, res);
+      if (responseBody) return res.json(responseBody);
+      return;
+    }
     const affiliations = await prisma.doctorHospitalAffiliation.findMany({
       where: { hospitalId: hospital.id, doctor: { isActive: true } },
       select: { department: { select: { id: true, name: true } }, doctor: { select: {
@@ -82,15 +99,25 @@ async function recommendDoctors(req, res, next) {
       }
     }
     const { concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee } = parsed.data;
-    const result = await postToAI('/recommend-doctors', {
-      concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee,
-      doctors: [...byDoctor.values()],
-    });
-    if (result.status < 200 || result.status >= 300) return forward(res, result);
+    const doctors = [...byDoctor.values()];
+    let result;
+    try {
+      result = await postToAI('/recommend-doctors', {
+        concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee, doctors,
+      });
+    } catch (error) {
+      if (error.code !== 'AI_UNAVAILABLE') throw error;
+      console.error('[MediSlot AI] Using live-directory recommendation fallback', { code: error.code });
+      result = { status: 200, body: fallbackRecommendations({ concernText, hospitalId, bookingType, doctors }) };
+    }
+    if (result.status < 200 || result.status >= 300) {
+      console.error('[MediSlot AI] Recommendation upstream rejected request', { status: result.status });
+      return res.status(502).json({ error: 'The recommendation service could not process this request. Please check your description and retry, or contact support.' });
+    }
     const responseBody = validateRecommendationResponse(result, bookingType, res);
     if (!responseBody) return;
     return res.status(result.status).json(responseBody);
-  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); return next(error); }
+  } catch (error) { return aiError(res, error, 'recommend-doctors'); }
 }
 
 async function rankSlots(req, res, next) {
@@ -122,7 +149,7 @@ async function rankSlots(req, res, next) {
     if (!availableSlots.length) return res.json({ doctorId: doctor.id, date: parsed.data.date, rankedSlots: [], dataSource: 'postgresql' });
     const result = await postToAI('/rank-slots', { doctorId: doctor.id, date: parsed.data.date, availableSlots, existingAppointments, currentQueueLength, consultationHistory, preferredTime: parsed.data.preferredTime });
     return forward(res, result);
-  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); return next(error); }
+  } catch (error) { return aiError(res, error, 'rank-slots'); }
 }
 
 async function assistantChat(req, res, next) {
@@ -142,6 +169,6 @@ async function assistantChat(req, res, next) {
       selectedHospitalId: hospital?.id, liveBackendData: { ...(parsed.data.liveBackendData || {}), hospital, departments, doctors },
     });
     return forward(res, result);
-  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); return next(error); }
+  } catch (error) { return aiError(res, error, 'assistant-chat'); }
 }
-module.exports = { recommendDoctors, rankSlots, assistantChat };
+module.exports = { recommendDoctors, rankSlots, assistantChat, warmup };
