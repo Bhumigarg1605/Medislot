@@ -13,12 +13,16 @@ const api = axios.create({
   timeout: 20000,
   headers: { 'Content-Type': 'application/json' },
 });
+const configuredAiTimeout = Number(import.meta.env.VITE_AI_REQUEST_TIMEOUT_MS);
+const aiTimeout = Number.isSafeInteger(configuredAiTimeout) && configuredAiTimeout >= 1000 && configuredAiTimeout <= 185000
+  ? configuredAiTimeout : 75000;
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem(AUTH_TOKEN_KEY);
   if (token) config.headers.Authorization = `Bearer ${token}`;
   // Endpoint callers use router-relative paths (for example /auth/me). This
   // also protects against a caller accidentally including the API prefix.
   if (/^\/api(?:\/|$)/i.test(config.url || '')) config.url = config.url.replace(/^\/api(?=\/|$)/i, '');
+  if (/^\/ai(?:\/|$)/i.test(config.url || '')) config.timeout = aiTimeout;
   return config;
 });
 api.interceptors.response.use((response) => response, (error) => {
