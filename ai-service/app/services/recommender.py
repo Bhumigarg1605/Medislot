@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -37,6 +38,14 @@ def detect_departments(text: str) -> list[str]:
     return list(dict.fromkeys(display for pattern, display, _aliases in SPECIALTY_HINTS if re.search(pattern, text, re.IGNORECASE)))
 
 
+def finite_number(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def recommend_doctors(
     concern_text: str,
     doctors: list[dict[str, Any]],
@@ -49,7 +58,7 @@ def recommend_doctors(
     specialty_texts = [
         "Medical specialty: " + ". ".join(
             str(value) for value in [doctor.get("specialization"), doctor.get("qualifications"), doctor.get("bio"),
-                                     "; ".join(department.get("name", "") for department in doctor.get("departments", []))]
+                                     "; ".join(department.get("name", "") for department in (doctor.get("departments") or []))]
             if value
         )
         for doctor in doctors
@@ -62,25 +71,25 @@ def recommend_doctors(
     detected = detected_departments or []
     ranked = []
     for doctor, similarity in zip(doctors, similarities):
-        relevance = max(0.0, float(similarity))
-        profile = " ".join([str(doctor.get("specialization") or ""), *(str(item.get("name", "")) for item in doctor.get("departments", []))]).casefold()
+        relevance = min(1.0, max(0.0, finite_number(similarity)))
+        profile = " ".join([str(doctor.get("specialization") or ""), *(str(item.get("name", "")) for item in (doctor.get("departments") or []))]).casefold()
         matched_hints = [name for name in detected if any(alias in profile for alias in aliases_by_department.get(name, (name.casefold(),)))]
         if matched_hints:
             relevance = max(relevance, 0.82)
-        years = max(0, int(doctor.get("experienceYears") or 0))
+        years = max(0, int(finite_number(doctor.get("experienceYears"))))
         experience_score = min(years / 20.0, 1.0)
         availability_rows = doctor.get("availabilitySummary") or []
         availability_score = 1.0 if availability_rows else 0.0
-        wait_mins = max(0, int(doctor.get("currentWaitMins") or 0))
+        wait_mins = max(0, int(finite_number(doctor.get("currentWaitMins"))))
         wait_score = max(0.0, 1.0 - min(wait_mins, 120) / 120.0)
-        fee = float(doctor.get("consultationFee") or 0)
+        fee = max(0.0, finite_number(doctor.get("consultationFee")))
         if max_fee is None:
             fee_score = 1.0
         elif fee <= max_fee:
             fee_score = 1.0
         else:
             fee_score = max(0.0, 1.0 - ((fee - max_fee) / max(max_fee, 1.0)))
-        languages = [str(language).casefold() for language in doctor.get("languages", [])]
+        languages = [str(language).casefold() for language in (doctor.get("languages") or [])]
         language_score = 1.0 if not preferred_language else float(any(preferred_language.casefold() in language for language in languages))
         score = 100 * (0.45 * relevance + 0.15 * experience_score + 0.15 * availability_score + 0.15 * wait_score + 0.05 * fee_score + 0.05 * language_score)
         reasons = [f"Specialty relevance score: {relevance:.0%} based on semantic comparison with your concern."]
@@ -94,8 +103,14 @@ def recommend_doctors(
             reasons.append(f"Consultation fee is {fee:.2f}; your stated maximum is {max_fee:.2f}." if fee <= max_fee else f"Consultation fee is {fee:.2f}, above your stated maximum of {max_fee:.2f}.")
         if preferred_language:
             reasons.append(f"Preferred language {preferred_language} is listed." if language_score else f"Preferred language {preferred_language} was not found in the listed languages.")
+        doctor_payload = {key: doctor.get(key) for key in ["id", "doctorCode", "fullName", "qualifications", "specialization", "experienceYears", "consultationFee", "languages", "bio", "departments", "availabilitySummary", "currentQueueLength", "averageConsultationMins", "currentWaitMins"]}
+        doctor_payload.update({
+            "experienceYears": years, "consultationFee": fee, "currentWaitMins": wait_mins,
+            "currentQueueLength": max(0, int(finite_number(doctor.get("currentQueueLength")))),
+            "averageConsultationMins": max(0, int(finite_number(doctor.get("averageConsultationMins"), 15))),
+        })
         ranked.append({
-            "doctor": {key: doctor.get(key) for key in ["id", "doctorCode", "fullName", "qualifications", "specialization", "experienceYears", "consultationFee", "languages", "bio", "departments", "availabilitySummary", "currentQueueLength", "averageConsultationMins", "currentWaitMins"]},
+            "doctor": doctor_payload,
             "score": round(score, 2), "specialtyRelevance": round(relevance, 4), "reasons": reasons,
         })
     ranked.sort(key=lambda item: (-item["score"], item["doctor"]["id"]))

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, field_validator
 
 
 class DoctorReference(BaseModel):
@@ -30,19 +30,24 @@ class RecommendDoctorsRequest(BaseModel):
     preferredLocation: str | None = Field(default=None, max_length=120)
     city: str | None = Field(default=None, max_length=120)
     preferredLanguage: str | None = Field(default=None, max_length=80)
-    maxFee: float | None = Field(default=None, gt=0)
+    maxFee: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+class RecommendedDoctor(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str = Field(min_length=1)
 
 
 class DoctorRecommendation(BaseModel):
     model_config = ConfigDict(extra="allow")
-    doctor: dict[str, Any]
-    score: float
-    specialtyRelevance: float
+    doctor: RecommendedDoctor
+    score: FiniteFloat
+    specialtyRelevance: FiniteFloat
     reasons: list[str]
 
 
 class RecommendDoctorsResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
     isEmergency: bool
     safetyNotice: str
     emergencyNotice: str | None = None

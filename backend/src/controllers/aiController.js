@@ -2,21 +2,9 @@
 const { z } = require('zod');
 const prisma = require('../utils/prisma');
 const { postToAI } = require('../utils/aiClient');
+const { recommendationResponseSchema } = require('../schemas/aiResponses');
 const { parseDate, utcToday, isPastIstSlot } = require('../utils/date');
 const { timeMinutes, formatTime } = require('../utils/appointmentService');
-
-const recommendationResponseSchema = z.object({
-  isEmergency: z.boolean(),
-  safetyNotice: z.string().min(1),
-  emergencyNotice: z.string().optional(),
-  detectedDepartments: z.array(z.string()),
-  recommendations: z.array(z.object({
-    doctor: z.object({ id: z.string().min(1) }).passthrough(),
-    score: z.number().finite(),
-    reasons: z.array(z.string()),
-  }).passthrough()),
-  bookingType: z.enum(['ONLINE', 'OFFLINE']).optional(),
-}).passthrough();
 
 function validateRecommendationResponse(result, requestedBookingType, res) {
   const parsed = recommendationResponseSchema.safeParse(result.body);

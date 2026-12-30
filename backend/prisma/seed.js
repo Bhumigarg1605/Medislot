@@ -27,7 +27,7 @@ async function main() {
     });
     console.log(`Admin account ready: ${result.email}`);
     console.log(`ADMIN_EMAIL=${result.email}`);
-    console.log(`ADMIN_PASSWORD=${parsed.data.ADMIN_PASSWORD}`);
+    console.log('Admin password was hashed and stored. Password value not logged.');
 
     const hospitals = await prisma.hospital.findMany({ select: { id: true, name: true } });
     for (const hospital of hospitals) {

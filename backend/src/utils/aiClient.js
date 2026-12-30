@@ -15,9 +15,21 @@ function parseJsonResponse(rawBody) {
   }
 }
 
-function logResponseFailure({ path, status, contentType, rawBody, error }) {
+function safeTargetUrl(target) {
+  try {
+    const url = new URL(target);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch { return '(invalid AI_SERVICE_URL)'; }
+}
+
+function logResponseFailure({ path, target, status, contentType, rawBody, error }) {
   const diagnostic = {
     path,
+    ...(status === 404 ? { method: 'POST', targetUrl: safeTargetUrl(target) } : {}),
     upstreamStatus: status,
     contentType: contentType || '(missing)',
     bodyBytes: Buffer.byteLength(rawBody || '', 'utf8'),
@@ -46,20 +58,26 @@ async function postToAI(path, payload) {
     throw Object.assign(new Error(timeout ? 'AI service timed out' : 'AI service is unavailable'), { status: timeout ? 504 : 502 });
   }
 
+  if (response.status === 404) {
+    console.error('[MediSlot AI] Upstream route returned 404', {
+      method: 'POST', targetUrl: safeTargetUrl(target), upstreamStatus: response.status,
+      contentType: response.headers.get('content-type') || '(missing)',
+    });
+  }
   const rawBody = await response.text();
   let body;
   try { body = parseJsonResponse(rawBody); }
   catch (error) {
     const contentType = response.headers.get('content-type');
-    logResponseFailure({ path, status: response.status, contentType, rawBody, error });
+    logResponseFailure({ path, target, status: response.status, contentType, rawBody, error });
     throw Object.assign(new Error(`AI service returned a non-JSON response (HTTP ${response.status}, ${contentType || 'unknown content type'})`), { status: 502 });
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     const error = new TypeError(`Expected a JSON object, received ${body === null ? 'null' : Array.isArray(body) ? 'array' : typeof body}`);
-    logResponseFailure({ path, status: response.status, contentType: response.headers.get('content-type'), rawBody, error });
+    logResponseFailure({ path, target, status: response.status, contentType: response.headers.get('content-type'), rawBody, error });
     throw Object.assign(new Error(`AI service returned an unexpected JSON shape (HTTP ${response.status})`), { status: 502 });
   }
   return { status: response.status, body, rawBody };
 }
 
-module.exports = { postToAI, parseJsonResponse };
+module.exports = { postToAI, parseJsonResponse, safeTargetUrl };

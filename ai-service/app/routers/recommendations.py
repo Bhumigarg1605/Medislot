@@ -7,10 +7,10 @@ from ..services.recommender import EMERGENCY_NOTICE, SAFETY_NOTICE, detect_depar
 router = APIRouter(tags=["doctor-discovery"])
 
 
-@router.post("/recommend-doctors", response_model=RecommendDoctorsResponse)
+@router.post("/recommend-doctors", response_model=RecommendDoctorsResponse, response_model_exclude_none=True)
 def recommend(request: RecommendDoctorsRequest) -> dict:
     if has_red_flag(request.concernText):
-        return {"isEmergency": True, "emergencyNotice": EMERGENCY_NOTICE, "safetyNotice": SAFETY_NOTICE, "detectedDepartments": [], "recommendations": []}
+        return {"isEmergency": True, "emergencyNotice": EMERGENCY_NOTICE, "safetyNotice": SAFETY_NOTICE, "bookingType": request.bookingType, "detectedDepartments": [], "recommendations": []}
     if not active_hospital_exists(request.hospitalId):
         raise HTTPException(status_code=404, detail="Participating hospital not found")
     doctor_ids = [reference.resolved_id() for reference in request.doctors]

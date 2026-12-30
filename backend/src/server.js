@@ -46,6 +46,7 @@ const corsOptions = {
   optionsSuccessStatus: 204,
 };
 const app = express();
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(helmet());
 app.use(cors(corsOptions));
