@@ -51,6 +51,7 @@ app.disable('x-powered-by');
 app.use(helmet());
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
+app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 app.use(express.json({ limit: '32kb' }));
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.get('/api/health', async (_req, res, next) => {

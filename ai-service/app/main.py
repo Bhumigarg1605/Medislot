@@ -18,6 +18,11 @@ app.include_router(assistant_router)
 
 @app.get("/health")
 def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def readiness() -> dict[str, str]:
     with connection() as conn:
         conn.execute("SELECT 1")
     return {"status": "ok", "database": "connected"}
