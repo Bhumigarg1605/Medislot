@@ -45,11 +45,44 @@ test('unreachable AI returns validated live-directory fallback for the selected 
   assert.ok(result.body.fallbackNotice);
 });
 
-test('invalid AI responses are rejected instead of silently falling back', async () => {
+test('invalid AI responses use the validated local fallback', async () => {
   upstream = async () => ({ status: 200, body: { isEmergency: false } });
   const result = await request({ hospitalId: 'hospital', concernText: 'eyes' });
-  assert.equal(result.statusCode, 502);
-  assert.match(result.body.error, /could not be verified/);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.recommendations[0].doctor.id, 'doctor');
+  assert.ok(result.body.fallbackNotice);
+});
+
+test('timeouts, HTTP 502/500, and invalid JSON all return live fallback doctors', async () => {
+  for (const failure of [
+    Object.assign(new Error('timeout'), { name: 'TimeoutError' }),
+    Object.assign(new Error('gateway'), { status: 502, code: 'AI_UNAVAILABLE' }),
+    Object.assign(new Error('invalid JSON'), { status: 502, code: 'AI_INVALID_RESPONSE' }),
+  ]) {
+    upstream = async () => { throw failure; };
+    const result = await request({ hospitalId: 'hospital', concernText: 'eyes', bookingType: 'OFFLINE' });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body.recommendations[0].doctor.id, 'doctor');
+    assert.equal(result.body.bookingType, 'OFFLINE');
+    assert.ok(result.body.fallbackNotice);
+  }
+  for (const status of [500, 502, 503, 504]) {
+    upstream = async () => ({ status, body: { detail: 'upstream failure' }, contentType: 'application/json' });
+    const result = await request({ hospitalId: 'hospital', concernText: 'eyes' });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body.recommendations[0].doctor.id, 'doctor');
+  }
+});
+
+test('a doctor outside the selected hospital cannot be returned by upstream', async () => {
+  upstream = async () => ({ status: 200, body: {
+    isEmergency: false, safetyNotice: 'notice', detectedDepartments: ['Ophthalmology'],
+    recommendations: [{ doctor: { id: 'other' }, score: 90, reasons: ['match'] }],
+  } });
+  const result = await request({ hospitalId: 'hospital', concernText: 'eyes' });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body.recommendations.map((row) => row.doctor.id), ['doctor']);
+  assert.ok(result.body.fallbackNotice);
 });
 
 test('missing hospitals do not call the AI service', async () => {
@@ -64,4 +97,30 @@ test('urgent concerns receive immediate guidance without waiting for the AI serv
   assert.equal(result.statusCode, 200);
   assert.equal(result.body.isEmergency, true);
   assert.deepEqual(result.body.recommendations, []);
+});
+
+test('optional queue data failure still permits the directory fallback', async () => {
+  const original = prisma.queue.groupBy;
+  prisma.queue.groupBy = async () => { throw Object.assign(new Error('database unavailable'), { code: 'P1001' }); };
+  upstream = async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); };
+  try {
+    const result = await request({ hospitalId: 'hospital', concernText: 'eyes' });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body.recommendations[0].doctor.id, 'doctor');
+    assert.equal(result.body.recommendations[0].doctor.currentWaitMins, undefined);
+  } finally {
+    prisma.queue.groupBy = original;
+  }
+});
+
+test('a failed core hospital lookup is not replaced with fabricated results', async () => {
+  const original = prisma.hospital.findFirst;
+  prisma.hospital.findFirst = async () => { throw Object.assign(new Error('database unavailable'), { code: 'P1001' }); };
+  try {
+    const result = await request({ hospitalId: 'hospital', concernText: 'eyes' });
+    assert.ok(result.statusCode >= 500);
+    assert.match(result.body.error, /hospital directory/i);
+  } finally {
+    prisma.hospital.findFirst = original;
+  }
 });

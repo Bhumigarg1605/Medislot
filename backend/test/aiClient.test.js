@@ -50,7 +50,7 @@ test('retries gateway HTML and network failures until the service responds', asy
     if (calls === 3) return json({ detail: 'unavailable' }, 503);
     return json();
   });
-  const result = await postToAI('/recommend-doctors', {}, options);
+  const result = await postToAI('/rank-slots', {}, options);
   assert.equal(result.status, 200);
   assert.equal(calls, 4);
   assert.deepEqual(waits, [3000, 6000, 39000]);
@@ -75,11 +75,25 @@ test('stops after the budget and returns a friendly error', async () => {
     { timeoutMs: 10000 });
   await assert.rejects(() => postToAI('/recommend-doctors', {}, options), (error) => {
     assert.equal(error.status, 503);
-    assert.match(error.message, /waking up.*try again/i);
+    assert.match(error.message, /temporarily unavailable/i);
     return true;
   });
   assert.ok(calls <= 4);
   assert.ok(waits.reduce((sum, value) => sum + value, 0) <= 10000);
+});
+
+test('recommendations use only one fast retry before returning upstream failure', async () => {
+  for (const failure of [
+    () => new Response('<html>gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } }),
+    () => new Response('unavailable', { status: 500 }),
+    () => { throw new DOMException('Timed out', 'TimeoutError'); },
+  ]) {
+    let calls = 0;
+    const { options, waits } = clock(async () => { calls += 1; return failure(); });
+    await assert.rejects(() => postToAI('/recommend-doctors', {}, options), (error) => error.code === 'AI_UNAVAILABLE');
+    assert.equal(calls, 2);
+    assert.deepEqual(waits, [1000]);
+  }
 });
 
 test('does not retry a missing route or invalid JSON success', async () => {

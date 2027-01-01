@@ -16,8 +16,8 @@ function serviceError(message, status, code) {
   return Object.assign(new Error(message), { status, code });
 }
 
-function unavailableError() {
-  return serviceError('AI recommendation service is waking up or temporarily unavailable. Please try again in a few seconds.', 503, 'AI_UNAVAILABLE');
+function unavailableError(details = {}) {
+  return Object.assign(serviceError('AI service is temporarily unavailable.', 503, 'AI_UNAVAILABLE'), details);
 }
 
 function parseJsonResponse(rawBody) {
@@ -78,13 +78,20 @@ async function postToAI(path, payload, options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const sleep = options.sleep || delay;
   const now = options.now || (() => performance.now());
-  const attemptTimeout = options.attemptTimeoutMs ?? configuredTimeout('AI_SERVICE_TIMEOUT_MS', 60000);
-  const totalTimeout = options.timeoutMs ?? configuredTimeout('AI_SERVICE_TOTAL_TIMEOUT_MS', 90000);
+  const isRecommendation = path === '/recommend-doctors';
+  // Recommendations have a local fallback. Bound this path independently of
+  // the longer timeout used by other AI operations.
+  const retryDelays = isRecommendation ? [1000] : RETRY_DELAYS_MS;
+  const attemptTimeout = options.attemptTimeoutMs ?? (isRecommendation ? 6000 : configuredTimeout('AI_SERVICE_TIMEOUT_MS', 60000));
+  const totalTimeout = options.timeoutMs ?? (isRecommendation
+    ? Math.min(15000, configuredTimeout('AI_RECOMMENDATION_TIMEOUT_MS', 13000))
+    : configuredTimeout('AI_SERVICE_TOTAL_TIMEOUT_MS', 90000));
   const started = now();
   const deadline = started + totalTimeout;
   const body = JSON.stringify(payload);
 
-  for (let index = 0; index <= RETRY_DELAYS_MS.length; index += 1) {
+  let lastFailure = {};
+  for (let index = 0; index <= retryDelays.length; index += 1) {
     const remaining = Math.floor(deadline - now());
     if (remaining <= 0) break;
     let status, contentType, summary, retryAfter;
@@ -95,7 +102,7 @@ async function postToAI(path, payload, options = {}) {
       });
       status = response.status;
       contentType = response.headers.get('content-type') || '';
-      if (TRANSIENT_STATUSES.has(status)) {
+      if (TRANSIENT_STATUSES.has(status) || (isRecommendation && status === 500)) {
         summary = `HTTP ${status}`;
         const seconds = Number(response.headers.get('retry-after'));
         if (Number.isFinite(seconds) && seconds > 0) retryAfter = Math.min(seconds * 1000, 30000);
@@ -110,13 +117,13 @@ async function postToAI(path, payload, options = {}) {
           try { parsed = parseJsonResponse(rawBody); }
           catch {
             logFailure({ path, attempt: index + 1, status, contentType, summary: 'Invalid JSON response', retrying: false });
-            throw serviceError('The AI service returned an invalid response. Please try again or contact support if it persists.', 502, 'AI_INVALID_RESPONSE');
+            throw Object.assign(serviceError('The AI service returned an invalid response.', 502, 'AI_INVALID_RESPONSE'), { upstreamStatus: status, contentType: contentType.split(';')[0] });
           }
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             logFailure({ path, attempt: index + 1, status, contentType, summary: 'Unexpected JSON shape', retrying: false });
-            throw serviceError('The AI service returned an invalid response. Please try again or contact support if it persists.', 502, 'AI_INVALID_RESPONSE');
+            throw Object.assign(serviceError('The AI service returned an unexpected response shape.', 502, 'AI_INVALID_RESPONSE'), { upstreamStatus: status, contentType: contentType.split(';')[0] });
           }
-          return { status, body: parsed };
+          return { status, body: parsed, contentType: contentType.split(';')[0] };
         }
       }
     } catch (error) {
@@ -125,16 +132,17 @@ async function postToAI(path, payload, options = {}) {
     }
 
     const remainingForRetry = Math.floor(deadline - now());
-    const canRetry = index < RETRY_DELAYS_MS.length && remainingForRetry > 1000;
+    lastFailure = { upstreamStatus: status ?? null, contentType: contentType?.split(';')[0] || null, reason: summary, attempts: index + 1 };
+    const canRetry = index < retryDelays.length && remainingForRetry > 1000;
     // Fast gateway failures otherwise exhaust all retries before Render finishes booting.
-    const coldStartWait = index === 2 ? Math.max(0, COLD_START_GRACE_MS - (now() - started)) : 0;
-    const waitMs = canRetry ? Math.max(RETRY_DELAYS_MS[index], retryAfter || 0, coldStartWait) : 0;
+    const coldStartWait = !isRecommendation && index === 2 ? Math.max(0, COLD_START_GRACE_MS - (now() - started)) : 0;
+    const waitMs = canRetry ? Math.max(retryDelays[index], retryAfter || 0, coldStartWait) : 0;
     const retrying = canRetry && waitMs + 1000 < remainingForRetry;
     logFailure({ path, attempt: index + 1, status, contentType, summary, retrying, waitMs: retrying ? Math.round(waitMs) : 0 });
     if (!retrying) break;
     await sleep(waitMs);
   }
-  throw unavailableError();
+  throw unavailableError(lastFailure);
 }
 
 // Authenticated callers trigger a single background health request per process.

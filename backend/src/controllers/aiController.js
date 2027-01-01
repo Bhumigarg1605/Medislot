@@ -7,18 +7,51 @@ const { recommendationResponseSchema } = require('../schemas/aiResponses');
 const { parseDate, utcToday, isPastIstSlot } = require('../utils/date');
 const { timeMinutes, formatTime } = require('../utils/appointmentService');
 
-function validateRecommendationResponse(result, requestedBookingType, res) {
+function validateRecommendationResponse(result, requestedBookingType, doctorIds) {
   const parsed = recommendationResponseSchema.safeParse(result.body);
-  const bookingTypeMatches = !result.body.bookingType || result.body.bookingType === requestedBookingType;
-  if (parsed.success && bookingTypeMatches) return parsed.data;
+  const issues = parsed.success ? [] : parsed.error.issues.map(({ path, code }) => ({ path: path.join('.'), code }));
+  if (parsed.success && parsed.data.bookingType && parsed.data.bookingType !== requestedBookingType) {
+    issues.push({ path: 'bookingType', code: 'booking_type_mismatch' });
+  }
+  if (parsed.success && doctorIds) {
+    parsed.data.recommendations.forEach(({ doctor }, index) => {
+      if (!doctorIds.has(doctor.id)) issues.push({ path: `recommendations.${index}.doctor.id`, code: 'doctor_not_in_hospital' });
+    });
+  }
+  if (!issues.length) return parsed.data;
+  throw Object.assign(new Error('AI recommendation response failed schema validation'), {
+    code: 'AI_RESPONSE_SCHEMA', status: 502, upstreamStatus: result.status,
+    contentType: result.contentType, validationErrors: issues,
+  });
+}
 
-  const issues = parsed.success
-    ? [{ path: ['bookingType'], message: `Expected ${requestedBookingType}, received ${result.body.bookingType}` }]
-    : parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message }));
-  const diagnostic = { path: '/recommend-doctors', upstreamStatus: result.status, validationErrors: issues };
-  console.error('[MediSlot AI] Recommendation response failed schema validation', diagnostic);
-  res.status(502).json({ error: 'Doctor recommendations could not be verified. Please retry or contact support if this continues.' });
-  return null;
+function logRecommendationFallback(error) {
+  // Only log messages generated locally. Upstream bodies and arbitrary exception
+  // messages can contain patient information or credentials.
+  const safeMessages = new Set([
+    'AI service is temporarily unavailable.',
+    'The AI service returned an invalid response.',
+    'The AI service returned an unexpected response shape.',
+    'AI recommendation response failed schema validation',
+    'AI upstream HTTP failure',
+    'timeout',
+    'fetch failed',
+    'socket hang up',
+    'AI recommendation response failed schema validation',
+    'AI service is not configured. Please contact support.',
+    'AI service is not configured correctly. Please contact support.',
+  ]);
+  const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : 'AI_UPSTREAM_ERROR';
+  const safeReason = typeof error?.reason === 'string' &&
+    /^(?:HTTP [1-5]\d\d|timeout|network error|HTML proxy response|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/.test(error.reason);
+  const reason = safeReason ? error.reason : (error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timeout' : code);
+  console.error('[MediSlot AI] Using live-directory recommendation fallback', {
+    path: '/recommend-doctors', status: error && 'upstreamStatus' in Object(error) ? error.upstreamStatus : error?.status ?? null,
+    contentType: error?.contentType || null, code,
+    message: safeMessages.has(error?.message) ? error.message : 'AI upstream request failed.',
+    reason, attempts: error?.attempts || null, fallbackTriggered: true,
+    ...(error?.validationErrors ? { validationErrors: error.validationErrors } : {}),
+  });
 }
 
 const recommendSchema = z.object({
@@ -62,9 +95,7 @@ async function recommendDoctors(req, res, next) {
     // Do not delay emergency guidance while an upstream service wakes up.
     const urgent = urgentRecommendation(parsed.data);
     if (urgent) {
-      const responseBody = validateRecommendationResponse({ status: 200, body: urgent }, parsed.data.bookingType, res);
-      if (responseBody) return res.json(responseBody);
-      return;
+      return res.json(validateRecommendationResponse({ status: 200, body: urgent }, parsed.data.bookingType));
     }
     const affiliations = await prisma.doctorHospitalAffiliation.findMany({
       where: { hospitalId: hospital.id, doctor: { isActive: true } },
@@ -84,39 +115,48 @@ async function recommendDoctors(req, res, next) {
     }
     if (byDoctor.size) {
       const doctorIds = [...byDoctor.keys()];
-      const [availability, queues, history] = await Promise.all([
+      const details = await Promise.allSettled([
         prisma.doctorAvailability.findMany({ where: { hospitalId: hospital.id, doctorId: { in: doctorIds }, isBlocked: false, dayOfWeek: { not: null }, blockedDate: null }, select: { doctorId: true, dayOfWeek: true, startTime: true, endTime: true, slotDurationMins: true, maxPatientsPerSlot: true } }),
         prisma.queue.groupBy({ by: ['doctorId'], where: { hospitalId: hospital.id, doctorId: { in: doctorIds }, queueDate: utcToday(), status: { in: ['WAITING', 'IN_CONSULTATION'] } }, _count: { _all: true } }),
         prisma.consultationHistory.groupBy({ by: ['doctorId'], where: { doctorId: { in: doctorIds } }, _avg: { actualDurationMins: true } }),
       ]);
+      const [availability, queues, history] = details.map((entry, index) => {
+        if (entry.status === 'fulfilled') return entry.value;
+        console.error('[MediSlot AI] Optional doctor context unavailable', {
+          source: ['availability', 'queue', 'history'][index], code: entry.reason?.code || 'DATABASE_ERROR',
+        });
+        return [];
+      });
       for (const row of availability) byDoctor.get(row.doctorId)?.availabilitySummary.push({ dayOfWeek: row.dayOfWeek, startTime: row.startTime, endTime: row.endTime, slotDurationMins: row.slotDurationMins, maxPatientsPerSlot: row.maxPatientsPerSlot });
       const queuesByDoctor = new Map(queues.map((row) => [row.doctorId, row._count._all]));
       const averageByDoctor = new Map(history.map((row) => [row.doctorId, Math.round(row._avg.actualDurationMins || 15)]));
       for (const doctor of byDoctor.values()) {
         doctor.currentQueueLength = queuesByDoctor.get(doctor.id) || 0;
         doctor.averageConsultationMins = averageByDoctor.get(doctor.id) || 15;
-        doctor.currentWaitMins = doctor.currentQueueLength * doctor.averageConsultationMins;
+        if (details[1].status === 'fulfilled') {
+          doctor.currentWaitMins = doctor.currentQueueLength * doctor.averageConsultationMins;
+        }
       }
     }
     const { concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee } = parsed.data;
     const doctors = [...byDoctor.values()];
-    let result;
     try {
-      result = await postToAI('/recommend-doctors', {
+      const result = await postToAI('/recommend-doctors', {
         concernText, hospitalId, bookingType, preferredLocation, preferredLanguage, maxFee, doctors,
       });
+      if (result.status < 200 || result.status >= 300) {
+        throw Object.assign(new Error('AI upstream HTTP failure'), {
+          code: 'AI_HTTP_ERROR', upstreamStatus: result.status, contentType: result.contentType,
+          reason: `HTTP ${result.status}`,
+        });
+      }
+      const responseBody = validateRecommendationResponse(result, bookingType, new Set(byDoctor.keys()));
+      return res.status(200).json(responseBody);
     } catch (error) {
-      if (error.code !== 'AI_UNAVAILABLE') throw error;
-      console.error('[MediSlot AI] Using live-directory recommendation fallback', { code: error.code });
-      result = { status: 200, body: fallbackRecommendations({ concernText, hospitalId, bookingType, doctors }) };
+      logRecommendationFallback(error);
+      const fallback = fallbackRecommendations({ concernText, hospitalId, bookingType, doctors });
+      return res.status(200).json(validateRecommendationResponse({ status: 200, body: fallback }, bookingType, new Set(byDoctor.keys())));
     }
-    if (result.status < 200 || result.status >= 300) {
-      console.error('[MediSlot AI] Recommendation upstream rejected request', { status: result.status });
-      return res.status(502).json({ error: 'The recommendation service could not process this request. Please check your description and retry, or contact support.' });
-    }
-    const responseBody = validateRecommendationResponse(result, bookingType, res);
-    if (!responseBody) return;
-    return res.status(result.status).json(responseBody);
   } catch (error) { return aiError(res, error, 'recommend-doctors'); }
 }
 
